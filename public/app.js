@@ -45,8 +45,6 @@ async function boot() {
   }
 }
 
-const ADMIN_ONLY_PAGES = ['stats', 'mailboxes', 'roster'];
-
 function onHashChange() {
   const hash = (location.hash || '#tickets').replace('#', '');
   let page = hash.split('?')[0] || 'tickets';
@@ -60,7 +58,9 @@ function onHashChange() {
   }
 
   // Agents (non-admins) only ever get the Tickets page.
-  if (ADMIN_ONLY_PAGES.includes(page) && !(state.user && state.user.is_admin)) {
+  const canManage = state.user && ['admin', 'super_admin'].includes(state.user.role);
+  const canViewDashboard = state.user && state.user.role === 'admin';
+  if ((page === 'stats' && !canViewDashboard) || (['mailboxes', 'roster'].includes(page) && !canManage)) {
     page = 'tickets';
     location.hash = 'tickets';
   }
@@ -132,13 +132,13 @@ function renderApp() {
     ['tickets', 'Tickets'],
     ['officehours', 'Office Hours'],
     ['mystats', 'My Stats'],
-    ...(state.user.is_admin
+    ...(state.user.role === 'admin'
       ? [
           ['stats', 'Dashboard'],
           ['mailboxes', 'Mailboxes'],
           ['roster', 'Team'],
         ]
-      : []),
+      : state.user.role === 'super_admin' ? [['mailboxes', 'Mailboxes'], ['roster', 'Team']] : []),
   ];
 
   app.innerHTML = `
@@ -260,9 +260,9 @@ async function renderTickets() {
   }
   main.insertAdjacentHTML('beforeend', `
     <div class="section-header">
-      <h2 style="margin:0;">Tickets</h2>
+      <h2 style="margin:0;">${state.user.role === 'super_admin' ? 'Director Office Inbox' : 'Tickets'}</h2>
     </div>
-    ${!isAdmin ? '<p class="small">Showing tickets assigned to you.</p>' : ''}
+    ${state.user.role === 'super_admin' ? '<p class="small">Only tickets received at Director Office are shown here.</p>' : !isAdmin ? '<p class="small">Showing tickets assigned to you.</p>' : ''}
     <div class="filters">
       <div style="grid-column:1 / -1;display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:2px;">
         <strong style="font-size:14px;">Filters</strong>
@@ -446,6 +446,7 @@ function rowHtml(t) {
       <td>${t.learner_open_count != null ? t.learner_open_count : '—'}</td>
       <td>${escapeHtml(t.subject || '(no subject)')}
         ${t.is_automated ? '<span class="badge automated">automated</span>' : ''}
+        ${t.referred_at ? '<span class="badge">director referral</span>' : ''}
       </td>
       <td>${escapeHtml(t.assignee_name || '—')}</td>
       <td><span class="badge ${t.status}">${t.status}</span></td>
@@ -688,7 +689,7 @@ async function renderLearner() {
                   <td>${escapeHtml(t.from_address || '')}</td>
                   <td>${escapeHtml(t.sender_relationship || 'Learner')}</td>
                   <td>${escapeHtml(t.mailbox_email || '')}</td>
-                  <td>${escapeHtml(t.subject || '(no subject)')}</td>
+                  <td>${escapeHtml(t.subject || '(no subject)')} ${t.referred_at ? '<span class="badge">director referral</span>' : ''}</td>
                   <td>${escapeHtml(t.assignee_name || '—')}</td>
                   <td>${t.is_merged ? `<span class="badge">Merged → #${escapeHtml(t.merged_into_ticket_id)}</span>` : `<span class="badge ${escapeHtml(t.status)}">${escapeHtml(learnerStatusLabel(t.status))}</span>`}</td>
                   <td>${escapeHtml(t.tat && t.tat.first_response ? (t.tat.first_response.human || '—') : '—')}</td>
@@ -715,7 +716,7 @@ async function renderLearner() {
         const selected = [...ticketTableWrap.querySelectorAll('.learner-merge-check:checked')];
         const btn = el('merge-selected-btn');
         if (btn) {
-          btn.disabled = selected.length < 2 || !state.user.is_admin;
+          btn.disabled = selected.length < 2 || state.user.role !== 'admin';
           btn.textContent = `Merge selected (${selected.length})`;
         }
         const selectAll = el('select-all-learner');
@@ -989,7 +990,7 @@ function renderThread(messages, ticket) {
 }
 
 async function openTicket(id) {
-  const { ticket, mailbox_email, events, messages } = await api(`/tickets/${id}`);
+  const { ticket, mailbox_email, reply_mailbox_email, events, messages } = await api(`/tickets/${id}`);
   state.openTicketId = id;
 
   // Only relevant for office-hours-tagged tickets (prefills the reply BODY
@@ -1017,6 +1018,8 @@ async function openTicket(id) {
         ${ticket.is_automated ? '<span class="badge automated">automated</span>' : ''}
       </h2>
       <div class="small">From ${escapeHtml(ticket.from_address)} &middot; first received ${fmtDate(ticket.first_received_at || ticket.received_at)}${ticket.received_at && ticket.first_received_at && ticket.received_at !== ticket.first_received_at ? ' &middot; last activity ' + fmtDate(ticket.received_at) : ''} &middot; via ${escapeHtml(mailbox_email || '')}</div>
+      ${state.user.role === 'super_admin' && !ticket.referred_at ? '<div style="margin-top:10px;"><button class="secondary" id="refer-ticket-btn">Refer to Student Alerts</button></div>' : ''}
+      ${ticket.referred_at ? '<div class="info-banner" style="margin-top:8px;">Referred to the Student Alerts team. Replies are sent from the team mailbox.</div>' : ''}
       ${(() => {
         // Cross-reference every inbound message's To/Cc against our own
         // connected mailboxes (see pickOwnerMailbox in poller.js) so it's
@@ -1042,6 +1045,7 @@ async function openTicket(id) {
           ${renderThread(messages, ticket)}
 
           <label>Reply</label>
+          <div class="small">Sending from ${escapeHtml(reply_mailbox_email || mailbox_email || 'the source mailbox')}</div>
           <div class="reply-recipients">
             <div class="reply-field"><label>To</label><input id="reply-to" /></div>
             <div class="reply-field"><label>Cc</label><input id="reply-cc" /></div>
@@ -1083,10 +1087,9 @@ async function openTicket(id) {
               // EXPLICITLY granted on the Team page (see full_access column
               // comment in db.js) - not just because they're unrestricted by
               // default. Mirrors the backend check in PATCH /:id/assign.
-              const me = state.roster.find((r) => r.id === state.user.id);
-              const canAssign = state.user.is_admin || (me && me.mailbox_ids.includes(ticket.mailbox_id));
+              const canAssign = state.user.role === 'admin';
               if (!canAssign) {
-                return `<div>${escapeHtml((state.roster.find((r) => r.id === ticket.assignee_id) || {}).name || 'Unassigned')} <span class="small">(you need to be granted this mailbox on the Team page to reassign)</span></div>`;
+                return `<div>${escapeHtml((state.roster.find((r) => r.id === ticket.assignee_id) || {}).name || 'Unassigned')}</div>`;
               }
               // Only offer people who could actually see this ticket once
               // assigned: unrestricted (mailbox_ids.length === 0) or
@@ -1100,12 +1103,9 @@ async function openTicket(id) {
               // being assigned) - otherwise the dropdown would silently
               // show "Unassigned" as selected while the ticket is still
               // actually assigned to them underneath.
-              const eligible = state.roster.filter(
-                (r) =>
-                  r.id === ticket.assignee_id ||
-                  r.mailbox_ids.length === 0 ||
-                  r.mailbox_ids.includes(ticket.mailbox_id)
-              );
+              const eligible = state.roster.filter((r) => r.id === ticket.assignee_id || (
+                r.role === 'program_manager' && (ticket.referred_at || r.mailbox_ids.length === 0 || r.mailbox_ids.includes(ticket.mailbox_id))
+              ));
               return `
                 <select id="assignee-select">
                   <option value="">Unassigned</option>
@@ -1148,6 +1148,19 @@ async function openTicket(id) {
 
   backdrop.querySelector('.close-x').addEventListener('click', closeTicketModal);
   backdrop.addEventListener('click', (e) => { if (e.target === backdrop) closeTicketModal(); });
+
+  if (el('refer-ticket-btn')) {
+    el('refer-ticket-btn').addEventListener('click', async () => {
+      if (!confirm('Refer this ticket to the Student Alerts admin queue? It will leave your active director inbox.')) return;
+      try {
+        await api(`/tickets/${id}/refer`, { method: 'POST' });
+        closeTicketModal();
+        await loadTickets();
+      } catch (err) {
+        alert(err.message);
+      }
+    });
+  }
 
   el('status-select').addEventListener('change', async (e) => {
     await api(`/tickets/${id}/status`, { method: 'PATCH', body: JSON.stringify({ status: e.target.value }) });
@@ -1211,7 +1224,7 @@ async function openTicket(id) {
 
   el('reply-all-btn').addEventListener('click', () => {
     const lastInbound = [...(messages || [])].reverse().find((m) => m.direction === 'inbound');
-    const ownEmail = (mailbox_email || '').toLowerCase();
+    const ownEmail = (reply_mailbox_email || mailbox_email || '').toLowerCase();
     const originalTo = lastInbound ? extractEmails(lastInbound.to_address) : [];
     const originalCc = lastInbound ? extractEmails(lastInbound.cc_address) : [];
 
@@ -2022,6 +2035,7 @@ async function renderMyStatsData() {
 
 async function renderMailboxes() {
   const main = el('main');
+  const isSuperAdmin = state.user.role === 'super_admin';
   main.insertAdjacentHTML('beforeend', `
     <div class="section-header">
       <h2 style="margin:0;">Connected mailboxes</h2>
@@ -2032,7 +2046,7 @@ async function renderMailboxes() {
     </div>
     <div id="poll-now-status" class="small" style="margin-bottom:8px;"></div>
     <div class="mailbox-list" id="mailbox-list"></div>
-    <p class="small">Each mailbox owner should click "Connect new mailbox" themselves and sign in with their own Google account — no password sharing required.</p>
+    <p class="small">Each mailbox owner should connect their own Google account. The super admin labels each inbox as Director Office or Student Alerts before tickets are visible.</p>
   `);
 
   el('poll-now-btn').addEventListener('click', async () => {
@@ -2075,13 +2089,29 @@ async function renderMailboxList() {
     <div class="list-item">
       <div>
         <div>${escapeHtml(m.email)}</div>
-        <div class="meta">Status: ${escapeHtml(m.status)} ${m.last_synced_at ? '&middot; last synced ' + fmtDate(m.last_synced_at) : ''}</div>
+        <div class="meta">Status: ${escapeHtml(m.status)} · Inbox: ${escapeHtml(m.mailbox_type || 'unclassified')} ${m.last_synced_at ? '&middot; last synced ' + fmtDate(m.last_synced_at) : ''}</div>
+        ${isSuperAdmin ? `<label style="display:inline-flex;gap:8px;align-items:center;margin-top:8px;">Inbox role
+          <select data-mailbox-type="${m.id}" style="width:auto;">
+            ${[['unclassified','Needs setup'],['student_alerts','Student Alerts'],['team','Other team inbox'],['director_office','Director Office']].map(([v,l]) => `<option value="${v}" ${m.mailbox_type === v ? 'selected' : ''}>${l}</option>`).join('')}
+          </select></label>` : ''}
       </div>
       ${m.connected
         ? `<button class="danger" data-disconnect="${m.id}">Disconnect</button>`
         : `<span class="small">Use "+ Connect new mailbox" above to reconnect</span>`}
     </div>
   `).join('') || '<p class="small">No mailboxes connected yet.</p>';
+
+  document.querySelectorAll('[data-mailbox-type]').forEach((select) => {
+    select.addEventListener('change', async () => {
+      try {
+        await api(`/mailboxes/${select.dataset.mailboxType}/type`, { method: 'PATCH', body: JSON.stringify({ mailbox_type: select.value }) });
+        await renderMailboxList();
+      } catch (err) {
+        alert(err.message);
+        await renderMailboxList();
+      }
+    });
+  });
 
   document.querySelectorAll('[data-disconnect]').forEach((btn) => {
     btn.addEventListener('click', async () => {
@@ -2096,6 +2126,8 @@ async function renderMailboxList() {
 
 async function renderRoster() {
   const main = el('main');
+  const mayManageRoles = ['admin', 'super_admin'].includes(state.user.role);
+  const superExists = state.roster.some((m) => m.role === 'super_admin');
   main.insertAdjacentHTML('beforeend', `
     <div class="section-header"><h2 style="margin:0;">Team roster</h2></div>
     <div class="card" style="max-width:420px; margin-bottom:20px;">
@@ -2108,13 +2140,11 @@ async function renderRoster() {
         <input id="new-email" type="email" required />
         <label>Password</label>
         <input id="new-password" type="password" required />
-        <div style="margin-top:10px;">
-          <label style="display:inline-flex; align-items:center; gap:6px; margin:0;">
-            <input type="checkbox" id="new-is-admin" style="width:auto;" />
-            Admin (full access: roster, mailboxes, dashboard, all tickets)
-          </label>
-        </div>
-        <p class="small">Leave unchecked for an agent, who will only ever see tickets assigned to them.</p>
+        ${mayManageRoles ? `<label>Role</label><select id="new-role">
+          <option value="program_manager">Program manager</option><option value="admin">Admin</option>
+          ${!superExists ? '<option value="super_admin">Super admin</option>' : ''}
+        </select>` : ''}
+        <p class="small">Program managers handle assigned tickets. Admins triage team tickets. The super admin manages the private director inbox.</p>
         <div style="margin-top:14px;">
           <button type="submit">Add member</button>
         </div>
@@ -2132,7 +2162,7 @@ async function renderRoster() {
           name: el('new-name').value.trim(),
           email: el('new-email').value.trim(),
           password: el('new-password').value,
-          is_admin: el('new-is-admin').checked,
+          role: mayManageRoles ? el('new-role').value : 'program_manager',
         }),
       });
       await loadShellData();
@@ -2150,12 +2180,12 @@ function renderRosterList() {
   el('roster-list').innerHTML = state.roster.map((m) => `
     <div class="list-item">
       <div>
-        <div>${escapeHtml(m.name)} ${m.is_admin ? '<span class="small">(admin)</span>' : ''}</div>
+        <div>${escapeHtml(m.name)} <span class="small">(${escapeHtml(m.role || (m.is_admin ? 'admin' : 'program_manager'))})</span></div>
         <div class="meta">${escapeHtml(m.email)}${m.mailbox_ids && m.mailbox_ids.length ? ` &middot; restricted to ${m.mailbox_ids.length} mailbox${m.mailbox_ids.length === 1 ? '' : 'es'}` : ''}</div>
       </div>
       <div style="display:flex; gap:8px;">
-        <button class="secondary" data-edit="${m.id}">Edit</button>
-        <button class="danger" data-remove="${m.id}" ${m.id === state.user.id ? 'disabled title="Cannot remove yourself"' : ''}>Remove</button>
+        <button class="secondary" data-edit="${m.id}" ${m.role === 'super_admin' && state.user.role !== 'super_admin' ? 'disabled title="Only the super admin can manage this account"' : ''}>Edit</button>
+        <button class="danger" data-remove="${m.id}" ${m.id === state.user.id || (m.role === 'super_admin' && state.user.role !== 'super_admin') ? 'disabled title="Only the super admin can manage this account"' : ''}>Remove</button>
       </div>
     </div>
   `).join('') || '<p class="small">No team members yet.</p>';
@@ -2177,7 +2207,9 @@ function renderRosterList() {
 function openEditMember(id) {
   const member = state.roster.find((m) => m.id === id);
   if (!member) return;
-  const isAdmin = state.user.is_admin;
+  const canManage = ['admin', 'super_admin'].includes(state.user.role);
+  const mayChangeRole = canManage && !(member.id === state.user.id);
+  const superExists = state.roster.some((m) => m.role === 'super_admin' && m.id !== member.id);
 
   const backdrop = document.createElement('div');
   backdrop.className = 'modal-backdrop';
@@ -2191,16 +2223,16 @@ function openEditMember(id) {
         <label>Name</label>
         <input id="edit-name" value="${escapeHtml(member.name)}" required />
         <label>Email</label>
-        <input id="edit-email" type="email" value="${escapeHtml(member.email)}" ${isAdmin ? '' : 'disabled'} />
+        <input id="edit-email" type="email" value="${escapeHtml(member.email)}" ${canManage ? '' : 'disabled'} />
         <label>New password (leave blank to keep current)</label>
         <input id="edit-password" type="password" placeholder="••••••••" />
-        ${isAdmin ? `
-        <div style="margin-top:10px;">
-          <label style="display:inline-flex; align-items:center; gap:6px; margin:0;">
-            <input type="checkbox" id="edit-is-admin" style="width:auto;" ${member.is_admin ? 'checked' : ''} ${member.id === state.user.id ? 'disabled title="Cannot remove your own admin access"' : ''} />
-            Admin (full access)
-          </label>
-        </div>
+        ${mayChangeRole ? `<label>Role</label>
+          <select id="edit-role">
+            <option value="program_manager" ${member.role === 'program_manager' ? 'selected' : ''}>Program manager</option>
+            <option value="admin" ${member.role === 'admin' ? 'selected' : ''}>Admin</option>
+            ${!superExists ? `<option value="super_admin" ${member.role === 'super_admin' ? 'selected' : ''}>Super admin</option>` : ''}
+          </select>` : ''}
+        ${canManage ? `
         <hr style="margin:14px 0; border:none; border-top:1px solid #e5e7eb;" />
         <label style="display:inline-flex; align-items:center; gap:6px; margin:0;">
           <input type="checkbox" id="edit-restrict-mailboxes" style="width:auto;" ${member.mailbox_ids.length ? 'checked' : ''} />
@@ -2232,7 +2264,7 @@ function openEditMember(id) {
   backdrop.querySelector('.close-x').addEventListener('click', () => backdrop.remove());
   backdrop.addEventListener('click', (e) => { if (e.target === backdrop) backdrop.remove(); });
 
-  if (isAdmin) {
+  if (canManage) {
     el('edit-restrict-mailboxes').addEventListener('change', (e) => {
       el('mailbox-access-list').style.display = e.target.checked ? 'block' : 'none';
     });
@@ -2251,14 +2283,14 @@ function openEditMember(id) {
   el('edit-member-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const body = { name: el('edit-name').value.trim() };
-    if (isAdmin) {
+    if (canManage) {
       body.email = el('edit-email').value.trim();
-      body.is_admin = el('edit-is-admin').checked;
+      if (mayChangeRole) body.role = el('edit-role').value;
     }
     const password = el('edit-password').value;
     if (password) body.password = password;
 
-    if (isAdmin) {
+    if (canManage) {
       const restrict = el('edit-restrict-mailboxes').checked;
       const checked = Array.from(document.querySelectorAll('.mailbox-access-checkbox:checked')).map((c) => Number(c.value));
       if (restrict && checked.length === 0) {
@@ -2269,7 +2301,7 @@ function openEditMember(id) {
 
     try {
       await api(`/roster/${id}`, { method: 'PATCH', body: JSON.stringify(body) });
-      if (isAdmin) {
+      if (canManage) {
         const restrict = el('edit-restrict-mailboxes').checked;
         const mailbox_ids = restrict
           ? Array.from(document.querySelectorAll('.mailbox-access-checkbox:checked')).map((c) => Number(c.value))

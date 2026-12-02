@@ -57,14 +57,20 @@ function parseRequested(raw) {
  * table, so an unticked mailbox drops out of that table too rather than
  * lingering with a count of 0.
  */
-async function resolveMailboxScope(userId, rawParam) {
-  const all = await db.prepare('SELECT id, email, in_scope FROM mailboxes ORDER BY email').all();
+async function resolveMailboxScope(userId, rawParam, role) {
+  const all = await db.prepare('SELECT id, email, in_scope, mailbox_type FROM mailboxes ORDER BY email').all();
 
   // null here means unrestricted (see services/mailboxAccess.js).
   const accessible = await getAccessibleMailboxIds(userId);
   const allowedIds = accessible === null ? all.map((m) => m.id) : accessible;
   const allowedSet = new Set(allowedIds);
-  const visible = all.filter((m) => allowedSet.has(m.id));
+  // Aggregates must follow the same mailbox boundary as ticket lists. Team
+  // roles never get director mailbox totals; director metrics stay private.
+  const visible = all.filter((m) => allowedSet.has(m.id) && (
+    role === 'super_admin' ? m.mailbox_type === 'director_office' : ['team', 'student_alerts'].includes(m.mailbox_type)
+  ));
+  const visibleIds = visible.map((m) => m.id);
+  const visibleSet = new Set(visibleIds);
 
   const requested = parseRequested(rawParam);
 
@@ -75,9 +81,9 @@ async function resolveMailboxScope(userId, rawParam) {
     const defaults = visible.filter((m) => Number(m.in_scope) === 1).map((m) => m.id);
     // If somebody has marked every mailbox out of scope, fall back to all of
     // them rather than serving an all-zero Dashboard, which reads as a bug.
-    ids = defaults.length ? defaults : allowedIds;
+    ids = defaults.length ? defaults : visibleIds;
   } else {
-    ids = requested.filter((id) => allowedSet.has(id));
+    ids = requested.filter((id) => visibleSet.has(id));
   }
 
   const selected = new Set(ids);
@@ -96,7 +102,7 @@ async function resolveMailboxScope(userId, rawParam) {
   let listSql = '';
   let listParams = [];
 
-  if (accessible === null && excluded.length === 0) {
+  if (accessible === null && excluded.length === 0 && visibleIds.length === allowedIds.length) {
     // Unrestricted viewer with nothing filtered out: emit no clause at all,
     // so behaviour is byte-identical to before this feature existed.
   } else if (ids.length === 0) {

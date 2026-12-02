@@ -58,7 +58,7 @@ router.get('/:id', async (req, res, next) => {
     }
     const dateSql = dateClauses.length ? `AND ${dateClauses.join(' AND ')}` : '';
 
-    const scope = await resolveMailboxScope(req.user.id, req.query.mailboxIds);
+    const scope = await resolveMailboxScope(req.user.id, req.query.mailboxIds, req.user.role);
     const mbSql = scope.sql;
     const mbParams = scope.params;
 

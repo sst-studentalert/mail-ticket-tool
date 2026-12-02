@@ -3,8 +3,8 @@ const db = require('../db');
 const requireAuth = require('../middleware/requireAuth');
 const gmailAdapter = require('../services/gmailAdapter');
 const { computeTicketTat } = require('../services/tat');
-const { getAccessibleMailboxIds, getFullAccessMailboxIds, mailboxAllowed } = require('../services/mailboxAccess');
-const { recordMessage } = require('../services/poller');
+const { ticketVisibilitySql, canAccessTicket } = require('../services/ticketAccess');
+const { recordMessage, linkThread } = require('../services/poller');
 
 const router = express.Router();
 router.use(requireAuth);
@@ -317,34 +317,7 @@ function learnerRecord(mapping, value) {
 }
 
 async function getVisibility(req, alias = 't') {
-  const clauses = [];
-  const params = [];
-
-  if (!req.user.is_admin) {
-    const fullAccessMailboxIds = await getFullAccessMailboxIds(req.user.id);
-    if (fullAccessMailboxIds.length) {
-      clauses.push(`(${alias}.assignee_id = ? OR ${alias}.mailbox_id = ANY(?))`);
-      params.push(req.user.id, fullAccessMailboxIds);
-    } else {
-      clauses.push(`${alias}.assignee_id = ?`);
-      params.push(req.user.id);
-    }
-  }
-
-  const accessibleMailboxIds = await getAccessibleMailboxIds(req.user.id);
-  if (accessibleMailboxIds !== null) {
-    if (accessibleMailboxIds.length === 0) {
-      clauses.push('1 = 0');
-    } else {
-      clauses.push(`${alias}.mailbox_id = ANY(?)`);
-      params.push(accessibleMailboxIds);
-    }
-  }
-
-  return {
-    sql: clauses.length ? `AND ${clauses.join(' AND ')}` : '',
-    params,
-  };
+  return ticketVisibilitySql(req.user, alias, 'm');
 }
 
 function learnerIdentity(record) {
@@ -430,18 +403,9 @@ async function getTicketOr404(req, res) {
 // granted mailboxes* (mailbox_access is a separate, additional restriction
 // from the admin/agent role - see services/mailboxAccess.js). Returns true
 // (allowed) / false (should 403).
-async function canAccessTicket(req, ticket) {
-  const accessibleMailboxIds = await getAccessibleMailboxIds(req.user.id);
-  if (!mailboxAllowed(accessibleMailboxIds, ticket.mailbox_id)) return false;
-  if (req.user.is_admin) return true;
-  if (ticket.assignee_id === req.user.id) return true;
-  const fullAccessMailboxIds = await getFullAccessMailboxIds(req.user.id);
-  return fullAccessMailboxIds.includes(ticket.mailbox_id);
-}
-
 async function requireTicketAccess(req, res, ticket) {
-  if (!(await canAccessTicket(req, ticket))) {
-    res.status(403).json({ error: 'You can only view or act on tickets assigned to you' });
+  if (!(await canAccessTicket(req.user, ticket))) {
+    res.status(403).json({ error: 'You do not have access to this ticket' });
     return false;
   }
   return true;
@@ -456,6 +420,7 @@ router.get('/', async (req, res, next) => {
 
     const clauses = [];
     const params = [];
+    const ticketScope = await ticketVisibilitySql(req.user, 't', 'm');
 
     // Date range filters by first_received_at (when the ticket originally
     // arrived), not received_at (which can move forward if the thread gets
@@ -471,20 +436,7 @@ router.get('/', async (req, res, next) => {
       params.push(to_date);
     }
 
-    if (!req.user.is_admin) {
-      // Force-scope: agents can only ever see tickets assigned to them,
-      // except in mailboxes where they've been given "full access" (see
-      // full_access column comment in db.js) - there they see everything,
-      // same as an admin would within that mailbox.
-      const fullAccessMailboxIds = await getFullAccessMailboxIds(req.user.id);
-      if (fullAccessMailboxIds.length) {
-        clauses.push('(t.assignee_id = ? OR t.mailbox_id = ANY(?))');
-        params.push(req.user.id, fullAccessMailboxIds);
-      } else {
-        clauses.push('t.assignee_id = ?');
-        params.push(req.user.id);
-      }
-    } else if (assignee_id) {
+    if (req.user.role === 'admin' && assignee_id) {
       if (assignee_id === 'unassigned') {
         clauses.push('t.assignee_id IS NULL');
       } else {
@@ -493,21 +445,8 @@ router.get('/', async (req, res, next) => {
       }
     }
 
-    // Mailbox access allow-list - a separate, additional restriction from
-    // the admin/agent role above (see services/mailboxAccess.js). null
-    // means unrestricted, so no clause is added for members who've never
-    // had specific mailboxes granted.
-    const accessibleMailboxIds = await getAccessibleMailboxIds(req.user.id);
-    if (accessibleMailboxIds !== null) {
-      if (accessibleMailboxIds.length === 0) {
-        // Granted access to zero mailboxes - should see nothing, not
-        // everything. `= ANY('{}')` never matches any row.
-        clauses.push('1 = 0');
-      } else {
-        clauses.push('t.mailbox_id = ANY(?)');
-        params.push(accessibleMailboxIds);
-      }
-    }
+    clauses.push(ticketScope.sql.replace(/^AND\s+/, ''));
+    params.push(...ticketScope.params);
 
     if (mailbox_id) {
       clauses.push('t.mailbox_id = ?');
@@ -578,7 +517,9 @@ router.get('/', async (req, res, next) => {
     const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
     const rows = await db
       .prepare(
-        `SELECT t.*, m.email AS mailbox_email, tm.name AS assignee_name, mg.primary_ticket_id AS merged_into_ticket_id
+        `SELECT t.*, CASE WHEN ${req.user.role === 'program_manager' ? 'TRUE' : 'FALSE'} AND t.referred_at IS NOT NULL
+             THEN (SELECT email FROM mailboxes WHERE id = t.reply_mailbox_id) ELSE m.email END AS mailbox_email,
+                tm.name AS assignee_name, mg.primary_ticket_id AS merged_into_ticket_id
          FROM tickets t
          LEFT JOIN mailboxes m ON m.id = t.mailbox_id
          LEFT JOIN team_members tm ON tm.id = t.assignee_id
@@ -591,7 +532,7 @@ router.get('/', async (req, res, next) => {
 
     const visibility = await getVisibility(req, 't');
     const learnerRows = await db
-      .prepare(`SELECT t.from_address, t.status FROM tickets t WHERE t.is_automated = 0 ${visibility.sql}`)
+      .prepare(`SELECT t.from_address, t.status FROM tickets t LEFT JOIN mailboxes m ON m.id = t.mailbox_id WHERE t.is_automated = 0 ${visibility.sql}`)
       .all(...visibility.params);
     const learnerMapping = await loadLearnerMapping();
     const learnerCounts = buildLearnerCounts(learnerRows, learnerMapping);
@@ -639,7 +580,9 @@ router.get('/learner/:email', async (req, res, next) => {
     const senderParams = learnerEmails.flatMap((email) => [email, `%<${email}>%`]);
     const rows = await db
       .prepare(
-        `SELECT t.*, m.email AS mailbox_email, tm.name AS assignee_name, mg.primary_ticket_id AS merged_into_ticket_id
+        `SELECT t.*, CASE WHEN ${req.user.role === 'program_manager' ? 'TRUE' : 'FALSE'} AND t.referred_at IS NOT NULL
+             THEN (SELECT email FROM mailboxes WHERE id = t.reply_mailbox_id) ELSE m.email END AS mailbox_email,
+                tm.name AS assignee_name, mg.primary_ticket_id AS merged_into_ticket_id
          FROM tickets t
          LEFT JOIN mailboxes m ON m.id = t.mailbox_id
          LEFT JOIN team_members tm ON tm.id = t.assignee_id
@@ -730,6 +673,7 @@ router.post('/learner/:email/merge', async (req, res, next) => {
     const rows = await db.prepare(
       `SELECT t.*, mg.primary_ticket_id AS merged_into_ticket_id
        FROM tickets t
+       LEFT JOIN mailboxes m ON m.id = t.mailbox_id
        LEFT JOIN ticket_merges mg ON mg.secondary_ticket_id = t.id
        WHERE t.id IN (${placeholders}) AND t.is_automated = 0 ${visibility.sql}`
     ).all(...ids, ...visibility.params);
@@ -780,7 +724,7 @@ router.get('/:id', async (req, res, next) => {
     // services/poller.js), so there's no separate "sibling tickets" concept
     // any more - new messages in the thread show up in the events/history list
     // below (thread_new_message / thread_reopened) instead.
-    const events = await db
+    let events = await db
       .prepare(
         `SELECT e.*, tm.name AS actor_name FROM ticket_events e LEFT JOIN team_members tm ON tm.id = e.actor_id WHERE e.ticket_id = ? ORDER BY e.created_at`
       )
@@ -790,18 +734,44 @@ router.get('/:id', async (req, res, next) => {
     // table comment in db.js. Tickets created before this feature shipped
     // won't have any rows here (only tickets.body, which is still kept as a
     // fallback - see the frontend's ticket detail rendering).
-    const messages = await db
+    let messages = await db
       .prepare(`SELECT * FROM ticket_messages WHERE ticket_id = ? ORDER BY sent_at`)
       .all(ticket.id);
+    const replyMailbox = ticket.reply_mailbox_id
+      ? await db.prepare('SELECT * FROM mailboxes WHERE id = ?').get(ticket.reply_mailbox_id)
+      : null;
+    let privateAddress = null;
+    if (req.user.role === 'program_manager' || (ticket.referred_at && req.user.role === 'admin')) {
+      const director = await db.prepare("SELECT email FROM mailboxes WHERE mailbox_type = 'director_office' LIMIT 1").get();
+      privateAddress = director && director.email;
+      if (privateAddress) {
+        const redact = (value) => String(value || '').split(',').map((part) => part.trim())
+          .filter((part) => !part.toLowerCase().includes(privateAddress.toLowerCase())).join(', ');
+        const scrubAddress = (value) => String(value || '').replace(new RegExp(privateAddress.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'), 'Director Office');
+        messages = messages.map((message) => ({
+          ...message,
+          from_address: scrubAddress(message.from_address),
+          to_address: redact(message.to_address),
+          cc_address: redact(message.cc_address),
+        }));
+        events = events.map((event) => ({ ...event, detail: scrubAddress(event.detail) }));
+      }
+    }
 
     await mergeTableReady;
-    const mergeInfo = await db.prepare(
+    const mergeInfoAll = await db.prepare(
       `SELECT mg.primary_ticket_id, mg.secondary_ticket_id, mg.merged_at, tm.name AS merged_by_name
        FROM ticket_merges mg
        LEFT JOIN team_members tm ON tm.id = mg.merged_by
        WHERE mg.primary_ticket_id = ? OR mg.secondary_ticket_id = ?
        ORDER BY mg.merged_at`
     ).all(ticket.id, ticket.id);
+    const mergeInfo = [];
+    for (const item of mergeInfoAll) {
+      const relatedId = Number(item.primary_ticket_id) === Number(ticket.id) ? item.secondary_ticket_id : item.primary_ticket_id;
+      const relatedTicket = await db.prepare('SELECT * FROM tickets WHERE id = ?').get(relatedId);
+      if (relatedTicket && await canAccessTicket(req.user, relatedTicket)) mergeInfo.push(item);
+    }
 
     const mergedChildren = mergeInfo
       .filter((m) => Number(m.primary_ticket_id) === Number(ticket.id))
@@ -812,20 +782,46 @@ router.get('/:id', async (req, res, next) => {
     if (mergedChildren.length) {
       const ph = mergedChildren.map(() => '?').join(',');
       mergedTickets = await db.prepare(
-        `SELECT t.*, m.email AS mailbox_email, tm.name AS assignee_name
+        `SELECT t.*, CASE WHEN ${req.user.role === 'program_manager' ? 'TRUE' : 'FALSE'} AND t.referred_at IS NOT NULL
+             THEN (SELECT email FROM mailboxes WHERE id = t.reply_mailbox_id) ELSE m.email END AS mailbox_email,
+                tm.name AS assignee_name
          FROM tickets t
          LEFT JOIN mailboxes m ON m.id = t.mailbox_id
          LEFT JOIN team_members tm ON tm.id = t.assignee_id
          WHERE t.id IN (${ph}) ORDER BY t.first_received_at, t.received_at`
       ).all(...mergedChildren);
-      mergedMessages = await db.prepare(
-        `SELECT * FROM ticket_messages WHERE ticket_id IN (${ph}) ORDER BY sent_at`
-      ).all(...mergedChildren);
+      const accessibleChildren = [];
+      for (const child of mergedTickets) {
+        if (await canAccessTicket(req.user, child)) accessibleChildren.push(child.id);
+      }
+      mergedTickets = mergedTickets.filter((child) => accessibleChildren.includes(child.id));
+      if (accessibleChildren.length) {
+        const accessiblePh = accessibleChildren.map(() => '?').join(',');
+        mergedMessages = await db.prepare(
+          `SELECT * FROM ticket_messages WHERE ticket_id IN (${accessiblePh}) ORDER BY sent_at`
+        ).all(...accessibleChildren);
+      }
+    }
+    if (privateAddress) {
+      const scrubAddress = (value) => String(value || '').replace(new RegExp(privateAddress.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'), 'Director Office');
+      const redact = (value) => String(value || '').split(',').map((part) => part.trim())
+        .filter((part) => !part.toLowerCase().includes(privateAddress.toLowerCase())).join(', ');
+      mergedMessages = mergedMessages.map((message) => ({
+        ...message,
+        from_address: scrubAddress(message.from_address),
+        to_address: redact(message.to_address),
+        cc_address: redact(message.cc_address),
+      }));
     }
 
     res.json({
       ticket: serializeTicket(ticket),
-      mailbox_email: mailbox ? mailbox.email : null,
+      mailbox_email: ticket.referred_at && req.user.role === 'program_manager'
+        ? (replyMailbox ? replyMailbox.email : null)
+        : (mailbox ? mailbox.email : null),
+      reply_mailbox_email: ticket.referred_at
+        ? (replyMailbox ? replyMailbox.email : null)
+        : (mailbox ? mailbox.email : null),
       events,
       messages,
       merge_info: mergeInfo,
@@ -837,41 +833,40 @@ router.get('/:id', async (req, res, next) => {
   }
 });
 
-// PATCH /api/tickets/:id/assign - admins can assign in any mailbox they
-// have access to; non-admins can only assign within a mailbox they've been
-// EXPLICITLY granted on the Team page (an actual mailbox_access row for
-// them - full_access isn't required, just being granted that mailbox at
-// all). A non-admin who's fully unrestricted (never had any mailbox
-// specifically granted) still can't assign anything - "given access to a
-// mailbox" means an explicit grant, not the unrestricted default.
-router.patch('/:id/assign', async (req, res, next) => {
+// POST /api/tickets/:id/refer - director transfers a private ticket into the
+// Student Alerts queue. The original ticket and message history stay intact.
+router.post('/:id/refer', async (req, res, next) => {
   try {
+    if (req.user.role !== 'super_admin') return res.status(403).json({ error: 'Only the super admin can refer director tickets' });
     const ticket = await getTicketOr404(req, res);
     if (!ticket) return;
+    if (!(await requireTicketAccess(req, res, ticket))) return;
+    if (ticket.referred_at) return res.status(409).json({ error: 'This ticket has already been referred' });
+    const mailbox = await db.prepare("SELECT * FROM mailboxes WHERE mailbox_type = 'student_alerts' LIMIT 1").get();
+    if (!mailbox || !mailbox.refresh_token) return res.status(400).json({ error: 'Connect and label the Student Alerts mailbox before referring tickets' });
+    const sourceMailbox = await db.prepare('SELECT mailbox_type FROM mailboxes WHERE id = ?').get(ticket.mailbox_id);
+    if (!sourceMailbox || sourceMailbox.mailbox_type !== 'director_office') return res.status(400).json({ error: 'Only director office tickets can be referred' });
+    await db.prepare(`UPDATE tickets SET referred_at = datetime('now'), referred_by = ?, reply_mailbox_id = ?, assignee_id = NULL, status = 'unassigned', updated_at = datetime('now') WHERE id = ?`)
+      .run(req.user.id, mailbox.id, ticket.id);
+    await logEvent(ticket.id, req.user.id, 'director_referred_to_team', `Referred to Student Alerts (${mailbox.email})`);
+    res.json({ ok: true, ticket_id: ticket.id });
+  } catch (err) { next(err); }
+});
 
-    const actingUserMailboxes = await getAccessibleMailboxIds(req.user.id);
-    if (!mailboxAllowed(actingUserMailboxes, ticket.mailbox_id)) {
-      return res.status(403).json({ error: "You don't have access to this ticket's mailbox" });
-    }
-    const canAssign = req.user.is_admin || (actingUserMailboxes !== null && actingUserMailboxes.includes(ticket.mailbox_id));
-    if (!canAssign) {
-      return res.status(403).json({
-        error: 'Only an admin, or someone explicitly granted this mailbox on the Team page, can assign tickets',
-      });
-    }
+// Assignment belongs to the team admin; directors retain the private queue.
+router.patch('/:id/assign', async (req, res, next) => {
+  try {
+    if (req.user.role !== 'admin') return res.status(403).json({ error: 'Only admins can assign tickets' });
+    const ticket = await getTicketOr404(req, res);
+    if (!ticket) return;
+    if (!(await requireTicketAccess(req, res, ticket))) return;
 
     const { assignee_id } = req.body || {};
     if (assignee_id) {
       const member = await db.prepare('SELECT * FROM team_members WHERE id = ?').get(assignee_id);
-      if (!member) return res.status(400).json({ error: 'Unknown team member' });
-
-      // Don't assign a ticket to someone who wouldn't be able to see it -
-      // that'd be a ticket permanently stuck invisible to its own assignee.
-      const assigneeMailboxes = await getAccessibleMailboxIds(assignee_id);
-      if (!mailboxAllowed(assigneeMailboxes, ticket.mailbox_id)) {
-        return res.status(400).json({
-          error: "That team member doesn't have access to this ticket's mailbox - grant it on the Team page first",
-        });
+      if (!member || member.role !== 'program_manager') return res.status(400).json({ error: 'Choose a program manager' });
+      if (!(await canAccessTicket(member, { ...ticket, assignee_id: member.id }))) {
+        return res.status(400).json({ error: "That program manager doesn't have access to this mailbox" });
       }
     }
 
@@ -1066,13 +1061,17 @@ router.post('/:id/reply', async (req, res, next) => {
       return res.status(400).json({ error: 'Reply body is required' });
     }
 
-    const mailbox = await db.prepare('SELECT * FROM mailboxes WHERE id = ?').get(ticket.mailbox_id);
+    const replyMailboxId = ticket.referred_at ? ticket.reply_mailbox_id : ticket.mailbox_id;
+    const mailbox = replyMailboxId ? await db.prepare('SELECT * FROM mailboxes WHERE id = ?').get(replyMailboxId) : null;
     if (!mailbox || !mailbox.refresh_token) {
-      return res.status(400).json({ error: 'Source mailbox is not connected' });
+      return res.status(400).json({ error: 'Reply mailbox is not connected' });
     }
 
     const adapter = PROVIDERS[mailbox.provider];
     if (!adapter) return res.status(500).json({ error: `No adapter for provider ${mailbox.provider}` });
+    const mailboxThread = await db.prepare(
+      'SELECT gmail_thread_id FROM ticket_thread_links WHERE ticket_id = ? AND mailbox_id = ? LIMIT 1'
+    ).get(ticket.id, mailbox.id);
 
     // Reply-to address: prefer the From header of the original message,
     // unless the composer explicitly provided recipients (Reply/Reply All).
@@ -1086,9 +1085,31 @@ router.post('/:id/reply', async (req, res, next) => {
       return res.status(400).json({ error: 'At least one To recipient is required' });
     }
 
+    // Once referred, the director mailbox must not be copied into the team
+    // conversation, and the program manager must never send from it.
+    if (ticket.referred_at) {
+      const director = await db.prepare("SELECT lower(email) AS email FROM mailboxes WHERE mailbox_type = 'director_office' LIMIT 1").get();
+      const directorEmail = director && director.email;
+      const allRecipients = [...toList, ...ccList, ...bccList].map((value) => {
+        const match = /<([^>]+)>/.exec(value);
+        return (match ? match[1] : value).trim().toLowerCase();
+      });
+      if (directorEmail && allRecipients.includes(directorEmail)) {
+        return res.status(400).json({ error: 'Referred tickets cannot include the director mailbox as a recipient' });
+      }
+      if (mailbox.mailbox_type !== 'student_alerts' && mailbox.mailbox_type !== 'team') {
+        return res.status(400).json({ error: 'Referred tickets must be replied to from Student Alerts' });
+      }
+    }
+
     try {
       const sent = await adapter.sendReply(mailbox, {
-        threadId: ticket.gmail_thread_id,
+        // A handoff starts a new Gmail thread in Student Alerts. Preserve
+        // RFC reply headers for context, then link the new thread to the
+        // existing ticket so student follow-ups continue here.
+        threadId: ticket.referred_at
+          ? (ticket.reply_gmail_thread_id || undefined)
+          : (mailboxThread ? mailboxThread.gmail_thread_id : (Number(ticket.mailbox_id) === Number(mailbox.id) ? ticket.gmail_thread_id : undefined)),
         messageIdHeader: ticket.message_id_header,
         to: toList,
         cc: ccList,
@@ -1097,6 +1118,14 @@ router.post('/:id/reply', async (req, res, next) => {
         bodyText,
         bodyHtml,
       });
+
+      if (sent && sent.threadId) {
+        await linkThread(ticket.id, mailbox.id, sent.threadId);
+        if (ticket.referred_at) {
+          await db.prepare('UPDATE tickets SET reply_gmail_thread_id = COALESCE(reply_gmail_thread_id, ?) WHERE id = ?')
+            .run(sent.threadId, ticket.id);
+        }
+      }
 
       await db
         .prepare(

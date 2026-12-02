@@ -118,10 +118,10 @@ function extractEmails(headerValue) {
 //   1. If exactly one of our connected mailboxes is in the To header, that
 //      one owns it (it's the addressee; the others were just kept in the
 //      loop via Cc).
-//   2. Otherwise (several of our mailboxes are all in To, or none are in To
-//      at all but at least one is Cc'd), studentalert@ owns it by default
-//      if it's one of the matches - it's the primary intake mailbox.
-//   3. Failing that, the lowest-id matching mailbox wins, just for a stable,
+//   2. If the Director office is among multiple addressees, it owns the
+//      message so private content cannot land in the team queue by race.
+//   3. Otherwise Student Alerts owns multi-addressed mail by default.
+//   4. Failing that, the lowest-id matching mailbox wins, just for a stable,
 //      deterministic choice.
 // Returns { owner, matched } - matched is every one of our connected
 // mailboxes this message was actually addressed to (To or Cc), so the
@@ -135,11 +135,22 @@ function pickOwnerMailbox(message, connectedMailboxes) {
     (m) => toEmails.includes(m.email.toLowerCase()) || ccEmails.includes(m.email.toLowerCase())
   );
 
+  // During setup, fail closed if a message was addressed to a mailbox that
+  // has not yet been classified. It remains invisible until the super admin
+  // finishes assigning mailbox roles.
+  if (matched.length > 1) {
+    const directorOffice = matched.find((m) => m.mailbox_type === 'director_office');
+    if (directorOffice) return { owner: directorOffice, matched };
+    const unclassified = matched.find((m) => m.mailbox_type === 'unclassified');
+    if (unclassified) return { owner: unclassified, matched };
+  }
+
   const candidates = toMatches.length ? toMatches : matched;
   if (candidates.length === 0) return { owner: null, matched };
   if (candidates.length === 1) return { owner: candidates[0], matched };
 
-  const studentAlert = candidates.find((m) => m.email.toLowerCase().startsWith('studentalert'));
+  const studentAlert = candidates.find((m) => m.mailbox_type === 'student_alerts')
+    || candidates.find((m) => m.email.toLowerCase().startsWith('studentalert'));
   const owner = studentAlert || candidates.slice().sort((a, b) => a.id - b.id)[0];
   return { owner, matched };
 }
@@ -422,6 +433,7 @@ async function detectExternalReply(mailbox, sentMessage) {
 }
 
 async function pollMailbox(mailbox) {
+  if (mailbox.mailbox_type === 'unclassified') return;
   const adapter = providerFor(mailbox);
   try {
     const messages = await adapter.listNewMessages(mailbox);
@@ -481,7 +493,7 @@ async function pollMailbox(mailbox) {
 }
 
 async function pollAllMailboxes() {
-  const mailboxes = await db.prepare(`SELECT * FROM mailboxes WHERE refresh_token IS NOT NULL`).all();
+  const mailboxes = await db.prepare(`SELECT * FROM mailboxes WHERE refresh_token IS NOT NULL AND mailbox_type <> 'unclassified'`).all();
   for (const mailbox of mailboxes) {
     await pollMailbox(mailbox);
   }

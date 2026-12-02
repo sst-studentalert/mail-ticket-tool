@@ -4,7 +4,7 @@
 const express = require('express');
 const db = require('../db');
 const requireAuth = require('../middleware/requireAuth');
-const requireAdmin = require('../middleware/requireAdmin');
+const requireAdminOrSuperAdmin = require('../middleware/requireAdminOrSuperAdmin');
 const { hashPassword, publicUser } = require('../services/auth');
 
 const router = express.Router();
@@ -42,11 +42,20 @@ router.get('/', async (req, res, next) => {
   }
 });
 
-router.post('/', requireAdmin, async (req, res, next) => {
+router.post('/', requireAdminOrSuperAdmin, async (req, res, next) => {
   try {
-    const { name, email, password, is_admin } = req.body || {};
+    const { name, email, password } = req.body || {};
+    const requestedRole = req.body && req.body.role;
+    const role = requestedRole || ((req.body && req.body.is_admin) ? 'admin' : 'program_manager');
     if (!name || !email || !password) {
       return res.status(400).json({ error: 'name, email, and password are required' });
+    }
+    if (!['program_manager', 'admin', 'super_admin'].includes(role)) {
+      return res.status(400).json({ error: 'role must be program_manager, admin, or super_admin' });
+    }
+    if (role === 'super_admin') {
+      const existingSuperAdmin = await db.prepare("SELECT id FROM team_members WHERE role = 'super_admin' LIMIT 1").get();
+      if (existingSuperAdmin) return res.status(409).json({ error: 'A super admin account already exists' });
     }
     const existing = await db.prepare('SELECT id FROM team_members WHERE lower(email) = lower(?)').get(email);
     if (existing) {
@@ -55,8 +64,8 @@ router.post('/', requireAdmin, async (req, res, next) => {
 
     const hash = hashPassword(password);
     const info = await db
-      .prepare('INSERT INTO team_members (name, email, password_hash, is_admin) VALUES (?, ?, ?, ?) RETURNING id')
-      .run(name, email, hash, is_admin ? 1 : 0);
+      .prepare('INSERT INTO team_members (name, email, password_hash, is_admin, role) VALUES (?, ?, ?, ?, ?) RETURNING id')
+      .run(name, email, hash, role === 'admin' ? 1 : 0, role);
 
     const created = await db.prepare('SELECT * FROM team_members WHERE id = ?').get(info.lastInsertRowid);
     res.status(201).json({ member: publicUser(created) });
@@ -76,13 +85,22 @@ router.patch('/:id', async (req, res, next) => {
     const { id } = req.params;
     const member = await db.prepare('SELECT * FROM team_members WHERE id = ?').get(id);
     if (!member) return res.status(404).json({ error: 'Team member not found' });
+    if (member.role === 'super_admin' && req.user.role !== 'super_admin') {
+      return res.status(403).json({ error: 'Only a super admin can edit the super admin account' });
+    }
 
     const isSelf = Number(id) === req.user.id;
-    if (!req.user.is_admin && !isSelf) {
+    if (!['admin', 'super_admin'].includes(req.user.role) && !isSelf) {
       return res.status(403).json({ error: 'Admin access required' });
     }
 
-    const { name, email, password, is_admin } = req.body || {};
+    const { name, email, password } = req.body || {};
+    const requestedRole = req.body && req.body.role;
+    const role = requestedRole !== undefined
+      ? requestedRole
+      : (req.body && req.body.is_admin !== undefined
+        ? (req.body.is_admin ? 'admin' : 'program_manager')
+        : undefined);
     const fields = [];
     const values = [];
 
@@ -93,7 +111,7 @@ router.patch('/:id', async (req, res, next) => {
     }
 
     if (email !== undefined) {
-      if (!req.user.is_admin) {
+      if (!['admin', 'super_admin'].includes(req.user.role)) {
         return res.status(403).json({ error: 'Only an admin can change email addresses' });
       }
       if (!email.trim()) return res.status(400).json({ error: 'Email cannot be empty' });
@@ -105,15 +123,30 @@ router.patch('/:id', async (req, res, next) => {
       values.push(email.trim());
     }
 
-    if (is_admin !== undefined) {
-      if (!req.user.is_admin) {
-        return res.status(403).json({ error: 'Only an admin can change admin status' });
+    if (role !== undefined) {
+      if (!['program_manager', 'admin', 'super_admin'].includes(role)) {
+        return res.status(400).json({ error: 'role must be program_manager, admin, or super_admin' });
       }
-      if (isSelf && !is_admin) {
-        return res.status(400).json({ error: "You can't remove your own admin access while logged in as it." });
+      if (!['admin', 'super_admin'].includes(req.user.role)) {
+        return res.status(403).json({ error: 'Only an admin can change roles' });
       }
+      if (member.role === 'super_admin' && req.user.role !== 'super_admin') {
+        return res.status(403).json({ error: 'Only a super admin can change the super admin account' });
+      }
+      if (role === 'super_admin') {
+        const existingSuperAdmin = await db.prepare("SELECT id FROM team_members WHERE role = 'super_admin' AND id <> ? LIMIT 1").get(id);
+        if (existingSuperAdmin) return res.status(409).json({ error: 'A super admin account already exists' });
+      }
+      if (isSelf && req.user.role === 'admin' && role !== 'admin') {
+        return res.status(400).json({ error: "You can't change your own admin role while logged in as it." });
+      }
+      if (isSelf && req.user.role === 'super_admin' && role !== 'super_admin') {
+        return res.status(400).json({ error: "You can't change your own super admin role while logged in as it." });
+      }
+      fields.push('role = ?');
+      values.push(role);
       fields.push('is_admin = ?');
-      values.push(is_admin ? 1 : 0);
+      values.push(role === 'admin' ? 1 : 0);
     }
 
     if (password !== undefined) {
@@ -153,7 +186,7 @@ router.patch('/:id', async (req, res, next) => {
 // grants set here is scoped to those mailboxes for ticket visibility, same
 // as an agent would be, though they keep their admin-only management
 // abilities (Team/Mailboxes pages, team-wide Dashboard) either way.
-router.put('/:id/mailbox-access', requireAdmin, async (req, res, next) => {
+router.put('/:id/mailbox-access', requireAdminOrSuperAdmin, async (req, res, next) => {
   try {
     const { id } = req.params;
     const member = await db.prepare('SELECT id FROM team_members WHERE id = ?').get(id);
@@ -186,7 +219,7 @@ router.put('/:id/mailbox-access', requireAdmin, async (req, res, next) => {
   }
 });
 
-router.delete('/:id', requireAdmin, async (req, res, next) => {
+router.delete('/:id', requireAdminOrSuperAdmin, async (req, res, next) => {
   try {
     const { id } = req.params;
     if (Number(id) === req.user.id) {
@@ -194,6 +227,9 @@ router.delete('/:id', requireAdmin, async (req, res, next) => {
     }
     const member = await db.prepare('SELECT * FROM team_members WHERE id = ?').get(id);
     if (!member) return res.status(404).json({ error: 'Team member not found' });
+    if (member.role === 'super_admin' && req.user.role !== 'super_admin') {
+      return res.status(403).json({ error: 'Only a super admin can remove the super admin account' });
+    }
 
     await db.prepare('DELETE FROM team_members WHERE id = ?').run(id);
     // Unassign any tickets that pointed at this member.

@@ -99,6 +99,7 @@ async function migrate() {
       email TEXT NOT NULL UNIQUE,
       password_hash TEXT NOT NULL,
       is_admin INTEGER NOT NULL DEFAULT 0,
+      role TEXT NOT NULL DEFAULT 'program_manager',
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
@@ -114,6 +115,7 @@ async function migrate() {
       last_synced_at TIMESTAMPTZ,
       last_internal_date TEXT,
       last_sent_internal_date TEXT,
+      mailbox_type TEXT NOT NULL DEFAULT 'unclassified',
       status TEXT NOT NULL DEFAULT 'pending',
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -133,6 +135,10 @@ async function migrate() {
       first_received_at TIMESTAMPTZ,
       status TEXT NOT NULL DEFAULT 'unassigned',
       assignee_id INTEGER REFERENCES team_members(id) ON DELETE SET NULL,
+      referred_at TIMESTAMPTZ,
+      referred_by INTEGER REFERENCES team_members(id) ON DELETE SET NULL,
+      reply_mailbox_id INTEGER REFERENCES mailboxes(id) ON DELETE SET NULL,
+      reply_gmail_thread_id TEXT,
       tags TEXT NOT NULL DEFAULT '[]',
       is_automated INTEGER NOT NULL DEFAULT 0,
       automated_reason TEXT,
@@ -234,6 +240,17 @@ async function migrate() {
     ALTER TABLE tickets ADD COLUMN IF NOT EXISTS assigned_at TIMESTAMPTZ;
     ALTER TABLE tickets ADD COLUMN IF NOT EXISTS first_replied_at TIMESTAMPTZ;
     ALTER TABLE tickets ADD COLUMN IF NOT EXISTS closed_at TIMESTAMPTZ;
+    ALTER TABLE team_members ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'program_manager';
+    ALTER TABLE mailboxes ADD COLUMN IF NOT EXISTS mailbox_type TEXT NOT NULL DEFAULT 'unclassified';
+    ALTER TABLE tickets ADD COLUMN IF NOT EXISTS referred_at TIMESTAMPTZ;
+    ALTER TABLE tickets ADD COLUMN IF NOT EXISTS referred_by INTEGER REFERENCES team_members(id) ON DELETE SET NULL;
+    ALTER TABLE tickets ADD COLUMN IF NOT EXISTS reply_mailbox_id INTEGER REFERENCES mailboxes(id) ON DELETE SET NULL;
+    ALTER TABLE tickets ADD COLUMN IF NOT EXISTS reply_gmail_thread_id TEXT;
+    UPDATE team_members SET role = CASE WHEN is_admin = 1 THEN 'admin' ELSE 'program_manager' END
+      WHERE role = 'program_manager';
+    UPDATE team_members SET is_admin = CASE WHEN role = 'admin' THEN 1 ELSE 0 END;
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_one_super_admin ON team_members ((role)) WHERE role = 'super_admin';
+    CREATE INDEX IF NOT EXISTS idx_tickets_referral ON tickets(referred_at);
     ALTER TABLE mailboxes ADD COLUMN IF NOT EXISTS last_sent_internal_date TEXT;
     ALTER TABLE mailbox_access ADD COLUMN IF NOT EXISTS full_access INTEGER NOT NULL DEFAULT 0;
     -- to_address/cc_address: the raw To/Cc header of an INBOUND message,

@@ -46,7 +46,7 @@ router.get('/', async (req, res, next) => {
     // Which mailboxes this view covers: the viewer's mailbox_access
     // allow-list, intersected with whatever they've ticked in the filter bar
     // (?mailboxIds=). See services/mailboxScope.js.
-    const scope = await resolveMailboxScope(userId, req.query.mailboxIds);
+    const scope = await resolveMailboxScope(userId, req.query.mailboxIds, req.user.role);
     const mailboxSql = scope.sql;
     const mailboxParams = scope.params;
 

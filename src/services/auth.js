@@ -26,7 +26,8 @@ async function findUserById(id) {
 function publicUser(user) {
   if (!user) return null;
   const { password_hash, ...rest } = user;
-  return { ...rest, is_admin: !!rest.is_admin };
+  const role = rest.role || (rest.is_admin ? 'admin' : 'program_manager');
+  return { ...rest, role, is_admin: role === 'admin' };
 }
 
 // Creates the very first admin account from env vars if the roster is empty.
@@ -45,7 +46,7 @@ async function bootstrapAdmin() {
 
   const hash = hashPassword(config.adminPassword);
   await db
-    .prepare(`INSERT INTO team_members (name, email, password_hash, is_admin) VALUES (?, ?, ?, 1)`)
+    .prepare(`INSERT INTO team_members (name, email, password_hash, is_admin, role) VALUES (?, ?, ?, 1, 'admin')`)
     .run(config.adminName, config.adminEmail, hash);
 
   console.log(`[auth] Bootstrapped initial admin user: ${config.adminEmail}`);

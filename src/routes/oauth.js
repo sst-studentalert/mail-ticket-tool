@@ -6,7 +6,7 @@ const crypto = require('crypto');
 const db = require('../db');
 const config = require('../config');
 const requireAuth = require('../middleware/requireAuth');
-const requireAdmin = require('../middleware/requireAdmin');
+const requireAdminOrSuperAdmin = require('../middleware/requireAdminOrSuperAdmin');
 const gmailAdapter = require('../services/gmailAdapter');
 
 const router = express.Router();
@@ -49,7 +49,7 @@ function verifyState(token) {
 // by necessity - it's Google redirecting the browser back - but it's gated
 // by the signed `state` token minted here, which we only ever hand out to
 // an admin session).
-router.get('/google/start', requireAuth, requireAdmin, (req, res) => {
+router.get('/google/start', requireAuth, requireAdminOrSuperAdmin, (req, res) => {
   const state = signState({ userId: req.user.id, createdAt: Date.now() });
   const url = gmailAdapter.getAuthUrl(state);
   res.redirect(url);

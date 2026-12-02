@@ -19,11 +19,10 @@ instead) - see **Deploying to Vercel + Neon** below.
   follow-up message in an already-ticketed thread updates that same ticket
   (and reopens it if it had been replied/closed) instead of creating a
   duplicate.
-- **Roles**: every team member is either an **admin** (sees/manages
-  everything - all tickets, roster, mailboxes, team-wide Dashboard) or an
-  **agent** (only ever sees tickets assigned to them; can reply/tag/change
-  status/toggle automated on their own tickets, but can't reassign, manage
-  mailboxes/roster, or see the team Dashboard).
+- **Roles**: a **super admin** sees the active Director Office queue; an
+  **admin** sees Student Alerts/team tickets and director tickets explicitly
+  referred to the team; **program managers** see tickets assigned to them.
+  Admins cannot view the active Director Office queue.
 - **Assignment**: admins assign any ticket to anyone on the roster. Assigning
   sets status to `assigned`.
 - **Tags**: free-text tags per ticket, searchable.
@@ -55,8 +54,16 @@ instead) - see **Deploying to Vercel + Neon** below.
 - **Mailbox admin** (admin-only): connect/disconnect mailboxes via Google
   OAuth - each mailbox owner grants access themselves, nobody shares a
   password.
-- **Roster admin**: admins add/remove/edit team members (name, email, admin
-  flag, password reset). Anyone can edit their own name/password via the
+- **Director handoff**: both Director Office and Student Alerts mailboxes
+  feed this same dashboard. The super admin classifies each mailbox, replies
+  to director tickets from Director Office, or refers a ticket to Student
+  Alerts. Referral removes it from the director's active queue. Admins can
+  then assign it to a program manager. Team replies use Student Alerts and
+  start a new mail thread; follow-ups on that thread stay attached to the
+  referred ticket and do not copy the director mailbox.
+- **Roster admin**: admins add/remove/edit program managers and admins. The
+  first super admin can be created by an admin when no super admin exists;
+  afterward only the super admin manages that account. Anyone can edit their own name/password via the
   "My account" button, even agents who don't see the Team page.
 
 ## Team testing quickstart (Docker, no compiling anything)
@@ -79,9 +86,17 @@ inside a clean container instead.
 4. `docker-compose up -d` (starts both the app and a local `postgres`
    container; first run also applies schema migrations automatically).
 5. Open `http://localhost:3000`, log in with the admin credentials from
-   `.env`, and add your teammates on the **Team** page (uncheck "Admin" for
-   regular testers so they get the agent experience - only seeing tickets
-   assigned to them).
+   `.env`, and add your teammates on the **Team** page (choose Program
+   manager for regular team members so they only see tickets assigned to
+   them).
+
+For the director inbox feature, first connect both Google mailboxes from
+**Mailboxes**. Promote/create the director's login as the one **Super admin**
+on **Team**, then sign in as that person and label the inboxes **Director
+Office** and **Student Alerts**. Do this before enabling regular polling so
+messages addressed to both inboxes are safely filed under Director Office.
+The admin mailbox list intentionally hides unclassified and Director Office
+mailboxes; only the super admin can change a mailbox's role.
 
 Everyone testing on the same machine/network can hit the same
 `http://<that-machine's-IP>:3000` URL. If people are on different machines
@@ -106,6 +121,7 @@ src/
   middleware/
     requireAuth.js         Session-auth guard for API routes
     requireAdmin.js        Admin-only guard (run after requireAuth)
+    requireAdminOrSuperAdmin.js Shared management routes guard
   services/
     mailboxProvider.js     Documents the provider adapter interface (no code)
     gmailAdapter.js         Gmail implementation of that interface (also
@@ -124,11 +140,11 @@ src/
     auth.js                Password hashing (bcrypt) + first-run admin bootstrap
   routes/
     auth.js                POST /login, /logout, GET /me
-    oauth.js                Google OAuth "connect mailbox" start + callback
-                            (admin-only)
-    mailboxes.js            List (open) / disconnect (admin-only) mailboxes
-    tickets.js              List/filter (agents forced-scoped to their own),
-                            detail, assign (admin-only), status, tags,
+    oauth.js                Google OAuth connect flow (admin/super admin)
+    mailboxes.js            Role-filtered list / classify / disconnect
+    ticketAccess.js         Shared role boundary for ticket visibility
+    tickets.js              Role-scoped tickets, referrals, assignment,
+                            status, tags,
                             automated toggle, reply, mark-replied-externally
     roster.js               List (open); add/remove (admin-only); edit
                             (admin can edit anyone, anyone can self-edit
