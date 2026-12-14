@@ -421,47 +421,69 @@ async function detectExternalReply(mailbox, sentMessage) {
   return true;
 }
 
-async function pollMailbox(mailbox) {
+// Saves a mailbox's checkpoint columns. Called after EVERY processed
+// message (not just once at the end), so a poll that gets cut off part-way
+// - e.g. Vercel killing the function at its time limit - keeps everything it
+// already did, and the next poll resumes right after it.
+async function saveCheckpoint(mailboxId, column, value) {
+  if (!['last_internal_date', 'last_sent_internal_date'].includes(column)) {
+    throw new Error(`Unknown checkpoint column ${column}`);
+  }
+  await db
+    .prepare(`UPDATE mailboxes SET ${column} = ?, updated_at = datetime('now') WHERE id = ?`)
+    .run(value, mailboxId);
+}
+
+// Polls one mailbox. opts.deadline (epoch ms) is the time by which this
+// mailbox should stop fetching; anything left over is picked up by the next
+// poll. Returns a small summary for logging / the "Check now" button.
+async function pollMailbox(mailbox, { deadline } = {}) {
   const adapter = providerFor(mailbox);
+  const summary = { email: mailbox.email, created: 0, updated: 0, detectedReplies: 0, caughtUp: true, error: null };
   try {
-    const messages = await adapter.listNewMessages(mailbox);
-    let created = 0;
-    let updated = 0;
+    const inbox = await adapter.listNewMessages(mailbox, { deadline });
     let maxInternalDate = mailbox.last_internal_date || '0';
 
-    for (const message of messages) {
+    for (const message of inbox.messages) {
       const result = await createTicketFromMessage(mailbox, message);
-      if (result.created) created += 1;
-      else if (result.ticketId) updated += 1;
-      if (message.internalDate && message.internalDate > maxInternalDate) {
+      if (result.created) summary.created += 1;
+      else if (result.ticketId) summary.updated += 1;
+      // internalDate values are epoch-ms strings; compare numerically.
+      if (message.internalDate && Number(message.internalDate) > Number(maxInternalDate)) {
         maxInternalDate = message.internalDate;
+        await saveCheckpoint(mailbox.id, 'last_internal_date', maxInternalDate);
       }
     }
+    if (!inbox.complete) summary.caughtUp = false;
 
-    let detectedReplies = 0;
-    let maxSentInternalDate = mailbox.last_sent_internal_date || '0';
-    if (adapter.listSentMessages) {
-      const sentMessages = await adapter.listSentMessages(mailbox);
-      for (const sentMessage of sentMessages) {
-        if (await detectExternalReply(mailbox, sentMessage)) detectedReplies += 1;
-        if (sentMessage.internalDate && sentMessage.internalDate > maxSentInternalDate) {
+    // Only look at Sent once the inbox is fully caught up: a reply can only
+    // be matched to a ticket that already exists, so scanning Sent ahead of
+    // a half-processed inbox would just miss matches.
+    if (inbox.complete && adapter.listSentMessages) {
+      const sent = await adapter.listSentMessages(mailbox, { deadline });
+      let maxSentInternalDate = mailbox.last_sent_internal_date || '0';
+      for (const sentMessage of sent.messages) {
+        if (await detectExternalReply(mailbox, sentMessage)) summary.detectedReplies += 1;
+        if (sentMessage.internalDate && Number(sentMessage.internalDate) > Number(maxSentInternalDate)) {
           maxSentInternalDate = sentMessage.internalDate;
+          await saveCheckpoint(mailbox.id, 'last_sent_internal_date', maxSentInternalDate);
         }
       }
+      if (!sent.complete) summary.caughtUp = false;
     }
 
     await db
       .prepare(
-        `UPDATE mailboxes SET last_internal_date = ?, last_sent_internal_date = ?, last_synced_at = datetime('now'), status = 'connected', updated_at = datetime('now') WHERE id = ?`
+        `UPDATE mailboxes SET last_synced_at = datetime('now'), status = 'connected', updated_at = datetime('now') WHERE id = ?`
       )
-      .run(maxInternalDate, maxSentInternalDate, mailbox.id);
+      .run(mailbox.id);
 
-    if (created > 0 || updated > 0 || detectedReplies > 0) {
-      console.log(
-        `[poller] ${mailbox.email}: created ${created} new ticket(s), updated ${updated} existing thread(s), detected ${detectedReplies} external repl(y/ies)`
-      );
-    }
+    console.log(
+      `[poller] ${mailbox.email}: created ${summary.created} new ticket(s), updated ${summary.updated} existing thread(s), detected ${summary.detectedReplies} external repl(y/ies)${summary.caughtUp ? '' : ' - backlog remaining, continuing next poll'}`
+    );
   } catch (err) {
+    summary.error = err.message;
+    summary.caughtUp = false;
     console.error(`[poller] Failed to poll mailbox ${mailbox.email}:`, err.message);
     // A Gmail API rate-limit/quota error (see withQuotaRetry in
     // gmailAdapter.js - this is the case where retrying didn't clear it
@@ -478,13 +500,32 @@ async function pollMailbox(mailbox) {
         .run(mailbox.id);
     }
   }
+  return summary;
 }
 
-async function pollAllMailboxes() {
-  const mailboxes = await db.prepare(`SELECT * FROM mailboxes WHERE refresh_token IS NOT NULL`).all();
-  for (const mailbox of mailboxes) {
-    await pollMailbox(mailbox);
+// Polls every connected mailbox within a total time budget
+// (config.pollTimeBudgetMs), so the request always finishes before Vercel's
+// function time limit instead of being killed with a 504. Each mailbox gets
+// a fair share of whatever time is left, least-recently-synced first, so one
+// mailbox with a big backlog can never starve the others - and because
+// progress is saved after every message, the big one catches up over a few
+// polls.
+async function pollAllMailboxes({ timeBudgetMs = config.pollTimeBudgetMs } = {}) {
+  const startedAt = Date.now();
+  const hardDeadline = startedAt + timeBudgetMs;
+  const mailboxes = await db
+    .prepare(
+      `SELECT * FROM mailboxes WHERE refresh_token IS NOT NULL ORDER BY last_synced_at ASC NULLS FIRST, id ASC`
+    )
+    .all();
+
+  const results = [];
+  for (let i = 0; i < mailboxes.length; i++) {
+    const remaining = hardDeadline - Date.now();
+    const share = Math.max(0, Math.floor(remaining / (mailboxes.length - i)));
+    results.push(await pollMailbox(mailboxes[i], { deadline: Date.now() + share }));
   }
+  return { results, caughtUp: results.every((r) => r.caughtUp) };
 }
 
 let started = false;

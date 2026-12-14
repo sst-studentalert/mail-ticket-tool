@@ -31,8 +31,8 @@ async function handlePoll(req, res) {
     return res.status(401).json({ error: 'Unauthorized' });
   }
   try {
-    await pollAllMailboxes();
-    res.json({ ok: true, polledAt: new Date().toISOString() });
+    const { results, caughtUp } = await pollAllMailboxes();
+    res.json({ ok: true, polledAt: new Date().toISOString(), caughtUp, mailboxes: results });
   } catch (err) {
     console.error('[cron] Poll failed:', err);
     res.status(500).json({ error: 'Poll failed', detail: err.message });

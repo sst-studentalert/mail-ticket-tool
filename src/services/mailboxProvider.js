@@ -10,7 +10,7 @@
 //   handleOAuthCallback(code) -> Promise<{ email, refreshToken, accessToken, expiryDate }>
 //       Exchange an auth code for tokens and resolve the mailbox's own email address.
 //
-//   listNewMessages(mailboxRow) -> Promise<NormalizedMessage[]>
+//   listNewMessages(mailboxRow, { deadline }) -> Promise<{ messages: NormalizedMessage[], complete: boolean }>
 //       Return new INBOX messages since the mailbox's last checkpoint
 //       (implementation tracks its own checkpoint fields on the mailbox row,
 //       e.g. last_history_id / last_internal_date for Gmail).

@@ -2042,8 +2042,19 @@ async function renderMailboxes() {
     btn.textContent = 'Checking...';
     status.textContent = '';
     try {
-      await api('/mailboxes/poll-now', { method: 'POST' });
-      status.textContent = `Done — checked all mailboxes at ${fmtDate(new Date().toISOString())}.`;
+      const result = await api('/mailboxes/poll-now', { method: 'POST' });
+      const failed = (result.mailboxes || []).filter((m) => m.error);
+      const behind = (result.mailboxes || []).filter((m) => !m.error && !m.caughtUp);
+      const parts = [`Checked all mailboxes at ${fmtDate(new Date().toISOString())}.`];
+      if (behind.length) {
+        parts.push(
+          `Still catching up on a backlog for ${behind.map((m) => m.email).join(', ')} — progress was saved; click again (or wait for the next scheduled check) to continue.`
+        );
+      }
+      if (failed.length) {
+        parts.push(`Errors: ${failed.map((m) => `${m.email} (${m.error})`).join('; ')}`);
+      }
+      status.textContent = parts.join(' ');
       await renderMailboxList();
       if (state.page === 'tickets') await loadTickets();
     } catch (err) {

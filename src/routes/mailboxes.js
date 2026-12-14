@@ -49,8 +49,8 @@ router.delete('/:id', requireAdmin, async (req, res, next) => {
 // resetting a checkpoint).
 router.post('/poll-now', requireAdmin, async (req, res, next) => {
   try {
-    await pollAllMailboxes();
-    res.json({ ok: true, polledAt: new Date().toISOString() });
+    const { results, caughtUp } = await pollAllMailboxes();
+    res.json({ ok: true, polledAt: new Date().toISOString(), caughtUp, mailboxes: results });
   } catch (err) {
     next(err);
   }

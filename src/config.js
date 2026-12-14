@@ -34,6 +34,13 @@ const config = {
 
   pollCron: process.env.POLL_CRON || '*/3 * * * *',
 
+  // Total time one poll pass (cron or "Check for new emails now") may spend
+  // fetching mail before it stops and saves its progress. Must stay safely
+  // under the Vercel function time limit (maxDuration in vercel.json, 60s) -
+  // otherwise Vercel kills the request with a 504 and nothing is saved.
+  // Anything not fetched in time is picked up by the next poll.
+  pollTimeBudgetMs: Number.parseInt(process.env.POLL_TIME_BUDGET_MS || '40000', 10) || 40000,
+
   // On Vercel there's no long-running process to run node-cron in, so the
   // poller runs via a Vercel Cron Job hitting POST /api/cron/poll instead
   // (see src/routes/cron.js + vercel.json). Set this to "true" for

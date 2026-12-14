@@ -1,8 +1,19 @@
 {
+  "functions": {
+    "api/index.js": {
+      "maxDuration": 60
+    }
+  },
   "rewrites": [
-    { "source": "/(.*)", "destination": "/api/index" }
+    {
+      "source": "/(.*)",
+      "destination": "/api/index"
+    }
   ],
   "crons": [
-    { "path": "/api/cron/poll", "schedule": "0 0 * * *" }
+    {
+      "path": "/api/cron/poll",
+      "schedule": "0 0 * * *"
+    }
   ]
 }

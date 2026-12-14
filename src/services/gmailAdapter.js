@@ -502,99 +502,79 @@ async function getMessage(mailboxRow, providerMessageId) {
 
 // resilient even if the poller is down for a while.
 
-async function listNewMessages(mailboxRow) {
-  const gmail = clientFor(mailboxRow);
+async function listNewMessages(mailboxRow, opts = {}) {
   const lastSeenMs = Number.parseInt(mailboxRow.last_internal_date || '0', 10) || 0;
-
-  // Gmail's after: search accepts Unix timestamps (seconds), which avoids
-  // retrieving every older message from the same calendar day.
-  let q = 'in:inbox';
-  if (lastSeenMs > 0) {
-    q += ` after:${Math.max(0, Math.floor(lastSeenMs / 1000) - 2)}`;
-  }
-
-  const results = [];
-  let pageToken;
-  let rawCount = 0;
-
-  do {
-    const { data } = await gmail.users.messages.list({
-      userId: 'me',
-      q,
-      maxResults: 50,
-      ...(pageToken ? { pageToken } : {}),
-    });
-
-    const candidates = data.messages || [];
-    rawCount += candidates.length;
-
-    for (const candidate of candidates) {
-      if (rawCount > 20) await sleep(150);
-
-      const full = await getMessage(mailboxRow, candidate.id);
-      const internalDateMs = Number.parseInt(full.internalDate || '0', 10) || 0;
-      if (internalDateMs > lastSeenMs) results.push(full);
-    }
-
-    pageToken = data.nextPageToken;
-  } while (pageToken);
-
-  results.sort(
-    (a, b) =>
-      (Number.parseInt(a.internalDate || '0', 10) || 0) -
-      (Number.parseInt(b.internalDate || '0', 10) || 0)
-  );
-
-  console.log(
-    `[gmailAdapter] listNewMessages(${mailboxRow.email}): ${rawCount} Gmail candidate(s), ${results.length} newer than checkpoint`
-  );
-
-  return results;
+  return listSince(mailboxRow, 'in:inbox', lastSeenMs, opts);
 }
 
 // Lists new messages in the mailbox's SENT folder since the last checkpoint
-
 // (mirrors listNewMessages, but for outgoing mail). Used to auto-detect
-
 // replies sent directly from the user's own mail client instead of through
-
 // this tool - see services/poller.js.
+async function listSentMessages(mailboxRow, opts = {}) {
+  const lastSeenMs = Number.parseInt(mailboxRow.last_sent_internal_date || '0', 10) || 0;
+  return listSince(mailboxRow, 'in:sent', lastSeenMs, opts);
+}
 
-async function listSentMessages(mailboxRow) {
+// Shared implementation for listNewMessages/listSentMessages.
+//
+// Returns { messages, complete }:
+//   - messages: fully-fetched, normalized messages newer than lastSeenMs,
+//     sorted OLDEST FIRST, so the caller can advance its checkpoint message
+//     by message and never skip anything.
+//   - complete: false if we stopped early because opts.deadline (epoch ms)
+//     was reached. The caller then saves its checkpoint at the last message
+//     it processed, and the next poll carries on from there.
+//
+// Why this matters: previously every new message since the checkpoint was
+// fetched in one go and the checkpoint was only saved at the very end. If a
+// busy mailbox (studentalert@) built up a backlog, the fetch ran past
+// Vercel's function time limit (504), the checkpoint was never saved, and
+// every later poll tried the same ever-growing backlog again - the mailbox
+// got permanently stuck. Fetching oldest-first under a time budget means
+// every poll makes progress, however big the backlog.
+async function listSince(mailboxRow, baseQuery, lastSeenMs, { deadline } = {}) {
   const gmail = clientFor(mailboxRow);
-  const lastSeenMs =
-    Number.parseInt(mailboxRow.last_sent_internal_date || '0', 10) || 0;
+  const outOfTime = () => deadline && Date.now() >= deadline;
 
-  let q = 'in:sent';
+  // Gmail's after: search accepts Unix timestamps (seconds), which avoids
+  // retrieving every older message from the same calendar day.
+  let q = baseQuery;
   if (lastSeenMs > 0) {
     q += ` after:${Math.max(0, Math.floor(lastSeenMs / 1000) - 2)}`;
   }
 
-  const results = [];
+  // Step 1: collect candidate ids only (cheap - up to 500 per call). Gmail
+  // returns newest first; we reverse so we can work oldest first.
+  const ids = [];
   let pageToken;
-  let rawCount = 0;
-
   do {
-    const { data } = await gmail.users.messages.list({
-      userId: 'me',
-      q,
-      maxResults: 50,
-      ...(pageToken ? { pageToken } : {}),
-    });
-
-    const candidates = data.messages || [];
-    rawCount += candidates.length;
-
-    for (const candidate of candidates) {
-      if (rawCount > 20) await sleep(150);
-
-      const full = await getMessage(mailboxRow, candidate.id);
-      const internalDateMs = Number.parseInt(full.internalDate || '0', 10) || 0;
-      if (internalDateMs > lastSeenMs) results.push(full);
-    }
-
+    const { data } = await withQuotaRetry(() =>
+      gmail.users.messages.list({
+        userId: 'me',
+        q,
+        maxResults: 500,
+        ...(pageToken ? { pageToken } : {}),
+      })
+    );
+    for (const m of data.messages || []) ids.push(m.id);
     pageToken = data.nextPageToken;
   } while (pageToken);
+  ids.reverse();
+
+  // Step 2: fetch full messages oldest first until done or out of time.
+  const results = [];
+  let complete = true;
+  for (let i = 0; i < ids.length; i++) {
+    if (outOfTime()) {
+      complete = false;
+      break;
+    }
+    if (ids.length > 20) await sleep(150);
+    const full = await getMessage(mailboxRow, ids[i]);
+    const internalDateMs = Number.parseInt(full.internalDate || '0', 10) || 0;
+    if (internalDateMs > lastSeenMs) results.push(full);
+  }
 
   results.sort(
     (a, b) =>
@@ -602,11 +582,22 @@ async function listSentMessages(mailboxRow) {
       (Number.parseInt(b.internalDate || '0', 10) || 0)
   );
 
+  // If we stopped early, drop any trailing messages that share the exact
+  // same timestamp as the last one kept: an unfetched message with that
+  // same timestamp would otherwise be filtered out next time (we only take
+  // messages strictly newer than the checkpoint). They'll simply be fetched
+  // again next poll - re-processing is a no-op thanks to message-id dedup.
+  if (!complete && results.length > 1) {
+    const lastDate = results[results.length - 1].internalDate;
+    const trimmed = results.filter((m) => m.internalDate !== lastDate);
+    if (trimmed.length > 0) results.splice(0, results.length, ...trimmed);
+  }
+
   console.log(
-    `[gmailAdapter] listSentMessages(${mailboxRow.email}): ${rawCount} Gmail candidate(s), ${results.length} newer than checkpoint`
+    `[gmailAdapter] ${baseQuery} (${mailboxRow.email}): ${ids.length} Gmail candidate(s), fetched ${results.length} newer than checkpoint${complete ? '' : ' - stopped early (time budget), will continue next poll'}`
   );
 
-  return results;
+  return { messages: results, complete };
 }
 
 // Fetches every message in a Gmail thread (not just what's newer than a
